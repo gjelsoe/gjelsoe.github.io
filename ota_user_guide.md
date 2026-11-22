@@ -208,7 +208,8 @@ ota config fastlane off               # turn it off (default)
 The nodes check with each other before they move (the short code must match), and again on the new channel
 before the transfer continues there. If anything does not fit — not set up on the other node, different
 settings, no contact on the new channel — the transfer simply carries on on the normal channel, and
-`ota config fastlane` shows why under `last:`. Both nodes are back on the normal channel when the download is
+`ota config fastlane` shows why under `last:`. If it stalled or lost contact, the node tries the fastlane again
+after 20 s (up to 3 times per update). Both nodes are back on the normal channel when the download is
 done, after 30 s without progress, and after 10 minutes at the latest. While they are on the fastlane they
 do not repeat normal mesh traffic, so update one node at a time. Downloads that start by themselves
 (autofetch) never use the fastlane.
