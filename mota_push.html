@@ -4385,10 +4385,36 @@ window.MOTA_WORKER_SRC = "/* detools-js 0.1.0; MIT; adapted for Uint8Array and b
   if ('serial' in navigator) navigator.serial.addEventListener('disconnect', (e) => { if (port && e.target === port) { log('USB node unplugged.', 'err'); disconnect(); } });
   window.addEventListener('beforeunload', (e) => { if (serving) { e.preventDefault(); e.returnValue = ''; } });
 
-  function sendCmd() { const v = $('cmd').value.trim(); if (!v || !writer) return; queueLine(v); $('cmd').value = ''; }
+  // Command history: the last HIST_MAX sent lines, Arrow Up / Down to step through them (kept in this browser).
+  const HIST_MAX = 10, HIST_KEY = 'mota_push.cmdHistory';
+  let hist = [], histPos = 0, histDraft = '';
+  try { const h = JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); if (Array.isArray(h)) hist = h.slice(-HIST_MAX); } catch (e) {}
+  histPos = hist.length;
+  function histAdd(v) {
+    const i = hist.indexOf(v);
+    if (i >= 0) hist.splice(i, 1);           // a repeated command moves to the newest place
+    hist.push(v);
+    if (hist.length > HIST_MAX) hist.shift();
+    histPos = hist.length; histDraft = '';
+    try { localStorage.setItem(HIST_KEY, JSON.stringify(hist)); } catch (e) {}
+  }
+  function histStep(d) {
+    const el = $('cmd');
+    if (histPos === hist.length) histDraft = el.value;   // keep what was being typed
+    const p = Math.max(0, Math.min(hist.length, histPos + d));
+    if (p === histPos) return;
+    histPos = p;
+    el.value = p === hist.length ? histDraft : hist[p];
+    el.setSelectionRange(el.value.length, el.value.length);
+  }
+  function sendCmd() { const v = $('cmd').value.trim(); if (!v || !writer) return; histAdd(v); queueLine(v); $('cmd').value = ''; }
   $('send').addEventListener('click', sendCmd);
   $('clearlog').addEventListener('click', () => { logEl.replaceChildren(); logEl.scrollTop = 0; });
-  $('cmd').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendCmd(); });
+  $('cmd').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') sendCmd();
+    else if (e.key === 'ArrowUp') { e.preventDefault(); histStep(-1); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); histStep(1); }
+  });
   refresh();
 })();
 
