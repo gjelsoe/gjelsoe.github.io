@@ -4155,12 +4155,24 @@ window.MOTA_WORKER_SRC = "/* detools-js 0.1.0; MIT; adapted for Uint8Array and b
     }).catch(() => {});
     return writeChain;
   }
+  // The node's console echoes every line it receives; it is already in the log as '> text', so the echo
+  // is not logged again (it is still handed on below, like any other line).
+  let echoes = [];
+  function isEcho(text) {
+    const now = Date.now(), t = text.trim();
+    echoes = echoes.filter((e) => now - e.at < 5000);
+    const i = echoes.findIndex((e) => e.text === t);
+    if (i < 0) return false;
+    echoes.splice(i, 1);
+    return true;
+  }
   // flush: a lone '\r' first, so stray bytes in the node's line buffer become their own (failed) line instead of
   // a prefix of this command. Only on a RE-send (after "Unknown command"): firmware without the empty-line fix
   // answers the lone '\r' with "Unknown command" too (CheckedCommand / Handover only count a reply that follows
   // the echo of our own line), and older room-server / sensor consoles would glue it onto the command.
   function writeLine(text, flush = false) {
     log('> ' + text);
+    echoes.push({ text: text.trim(), at: Date.now() });
     return write(new TextEncoder().encode((flush ? '\r' : '') + text + '\r\n'));
   }
 
@@ -4215,7 +4227,7 @@ window.MOTA_WORKER_SRC = "/* detools-js 0.1.0; MIT; adapted for Uint8Array and b
   }
   function onWire(ev) {
     if (ev.type === 'line') {
-      log(ev.text, 'dev');
+      if (!isEcho(ev.text)) log(ev.text, 'dev');
       // The node gave up on us (it got no reply for a while, e.g. this computer slept) and detached the folder.
       // We are evidently back, so attach again — a few times at most, then leave it to the user.
       if (checked) {
