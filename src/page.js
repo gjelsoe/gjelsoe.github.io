@@ -186,12 +186,24 @@
     }).catch(() => {});
     return writeChain;
   }
+  // The node's console echoes every line it receives; it is already in the log as '> text', so the echo
+  // is not logged again (it is still handed on below, like any other line).
+  let echoes = [];
+  function isEcho(text) {
+    const now = Date.now(), t = text.trim();
+    echoes = echoes.filter((e) => now - e.at < 5000);
+    const i = echoes.findIndex((e) => e.text === t);
+    if (i < 0) return false;
+    echoes.splice(i, 1);
+    return true;
+  }
   // flush: a lone '\r' first, so stray bytes in the node's line buffer become their own (failed) line instead of
   // a prefix of this command. Only on a RE-send (after "Unknown command"): firmware without the empty-line fix
   // answers the lone '\r' with "Unknown command" too (CheckedCommand / Handover only count a reply that follows
   // the echo of our own line), and older room-server / sensor consoles would glue it onto the command.
   function writeLine(text, flush = false) {
     log('> ' + text);
+    echoes.push({ text: text.trim(), at: Date.now() });
     return write(new TextEncoder().encode((flush ? '\r' : '') + text + '\r\n'));
   }
 
@@ -246,7 +258,7 @@
   }
   function onWire(ev) {
     if (ev.type === 'line') {
-      log(ev.text, 'dev');
+      if (!isEcho(ev.text)) log(ev.text, 'dev');
       // The node gave up on us (it got no reply for a while, e.g. this computer slept) and detached the folder.
       // We are evidently back, so attach again — a few times at most, then leave it to the user.
       if (checked) {
@@ -404,8 +416,58 @@
   if ('serial' in navigator) navigator.serial.addEventListener('disconnect', (e) => { if (port && e.target === port) { log('USB node unplugged.', 'err'); disconnect(); } });
   window.addEventListener('beforeunload', (e) => { if (serving) { e.preventDefault(); e.returnValue = ''; } });
 
-  function sendCmd() { const v = $('cmd').value.trim(); if (!v || !writer) return; queueLine(v); $('cmd').value = ''; }
+  // Command history: the last HIST_MAX sent lines, Arrow Up / Down to step through them (kept in this browser).
+  const HIST_MAX = 10, HIST_KEY = 'mota_push.cmdHistory';
+  let hist = [], histPos = 0, histDraft = '';
+  try { const h = JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); if (Array.isArray(h)) hist = h.slice(-HIST_MAX); } catch (e) {}
+  histPos = hist.length;
+  function histAdd(v) {
+    const i = hist.indexOf(v);
+    if (i >= 0) hist.splice(i, 1);           // a repeated command moves to the newest place
+    hist.push(v);
+    if (hist.length > HIST_MAX) hist.shift();
+    histPos = hist.length; histDraft = '';
+    try { localStorage.setItem(HIST_KEY, JSON.stringify(hist)); } catch (e) {}
+  }
+  function histStep(d) {
+    const el = $('cmd');
+    if (histPos === hist.length) histDraft = el.value;   // keep what was being typed
+    const p = Math.max(0, Math.min(hist.length, histPos + d));
+    if (p === histPos) return;
+    histPos = p;
+    el.value = p === hist.length ? histDraft : hist[p];
+    el.setSelectionRange(el.value.length, el.value.length);
+  }
+  function sendCmd() { const v = $('cmd').value.trim(); if (!v || !writer) return; histAdd(v); queueLine(v); $('cmd').value = ''; }
+
+  // Copy the log window as plain text, one line per entry. The Clipboard API needs a secure context (file://
+  // and https are); the hidden-textarea fallback covers browsers that refuse it.
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+    return new Promise((resolve, reject) => {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      let ok = false; try { ok = document.execCommand('copy'); } catch (e) {}
+      ta.remove();
+      ok ? resolve() : reject(new Error('copy refused'));
+    });
+  }
+  function flashButton(btn, text) {
+    const old = btn.dataset.label || btn.textContent; btn.dataset.label = old;
+    btn.textContent = text; clearTimeout(btn._t); btn._t = setTimeout(() => { btn.textContent = old; }, 1500);
+  }
   $('send').addEventListener('click', sendCmd);
-  $('cmd').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendCmd(); });
+  $('clearlog').addEventListener('click', () => { logEl.replaceChildren(); logEl.scrollTop = 0; });
+  $('copylog').addEventListener('click', () => {
+    const text = Array.from(logEl.childNodes, (n) => n.textContent).join('\n');
+    if (!text) { flashButton($('copylog'), 'Empty'); return; }
+    copyText(text + '\n').then(() => flashButton($('copylog'), 'Copied'), () => flashButton($('copylog'), 'Failed'));
+  });
+  $('cmd').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') sendCmd();
+    else if (e.key === 'ArrowUp') { e.preventDefault(); histStep(-1); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); histStep(1); }
+  });
   refresh();
 })();

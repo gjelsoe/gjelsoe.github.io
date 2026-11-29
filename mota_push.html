@@ -46,7 +46,7 @@ button { font: inherit; font-weight: 600; border-radius: 6px; padding: 7px 14px;
 button.secondary { background: transparent; color: var(--accent); }
 button:disabled { opacity: .45; cursor: default; }
 button.small { font-size: 13px; padding: 3px 10px; }
-h2 > #clearlog { margin-left: auto; }
+h2 > .logbtns { margin-left: auto; display: flex; gap: 6px; }
 .check { display: flex; gap: 8px; align-items: center; font-weight: 400; }
 .summary { margin-top: 12px; display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px; font-size: 14px; }
 .summary dt { color: var(--muted); }
@@ -164,7 +164,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; margin-
   </section>
 
   <section>
-    <h2><span class="n">4</span> Log<button id="clearlog" class="secondary small" title="Empty the log window">Clear</button></h2>
+    <h2><span class="n">4</span> Log<span class="logbtns"><button id="copylog" class="secondary small" title="Copy the log window to the clipboard">Copy</button><button id="clearlog" class="secondary small" title="Empty the log window">Clear</button></span></h2>
     <pre id="log"></pre>
     <label class="check" style="margin-top:8px"><input id="verbose" type="checkbox"> Show every seeder request</label>
     <div class="cmd"><input id="cmd" type="text" placeholder="Console command for the USB node, e.g. ota status" disabled><button id="send" class="secondary" disabled>Send</button></div>
@@ -4408,8 +4408,31 @@ window.MOTA_WORKER_SRC = "/* detools-js 0.1.0; MIT; adapted for Uint8Array and b
     el.setSelectionRange(el.value.length, el.value.length);
   }
   function sendCmd() { const v = $('cmd').value.trim(); if (!v || !writer) return; histAdd(v); queueLine(v); $('cmd').value = ''; }
+
+  // Copy the log window as plain text, one line per entry. The Clipboard API needs a secure context (file://
+  // and https are); the hidden-textarea fallback covers browsers that refuse it.
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+    return new Promise((resolve, reject) => {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      let ok = false; try { ok = document.execCommand('copy'); } catch (e) {}
+      ta.remove();
+      ok ? resolve() : reject(new Error('copy refused'));
+    });
+  }
+  function flashButton(btn, text) {
+    const old = btn.dataset.label || btn.textContent; btn.dataset.label = old;
+    btn.textContent = text; clearTimeout(btn._t); btn._t = setTimeout(() => { btn.textContent = old; }, 1500);
+  }
   $('send').addEventListener('click', sendCmd);
   $('clearlog').addEventListener('click', () => { logEl.replaceChildren(); logEl.scrollTop = 0; });
+  $('copylog').addEventListener('click', () => {
+    const text = Array.from(logEl.childNodes, (n) => n.textContent).join('\n');
+    if (!text) { flashButton($('copylog'), 'Empty'); return; }
+    copyText(text + '\n').then(() => flashButton($('copylog'), 'Copied'), () => flashButton($('copylog'), 'Failed'));
+  });
   $('cmd').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') sendCmd();
     else if (e.key === 'ArrowUp') { e.preventDefault(); histStep(-1); }
