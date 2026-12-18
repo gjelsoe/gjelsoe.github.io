@@ -444,8 +444,17 @@ OTA_LEAVES:        manifest_id[4]  frag_idx(1)  frag_total(1)  bytes[]      # up
   removes the burst, so there is nothing to collide with. The mask is 16 bits, matching the reassembly bitmap
   (≤16 fragments/block; 1 KB blocks = 6). `OTA_HAVE` (broadcast catalog gossip that self-heals via re-query)
   and `OTA_PROOF` (a single packet) have no such burst and need no mask.
-- **Data and proof are separate phases.** `OTA_DATA` carries no proof; the proof is fetched once per block
-  via `OTA_REQ_PROOF`/`OTA_PROOF` after the block's data is complete.
+- **Data and proof are separate packets, normally without an extra round trip.** `OTA_DATA` carries no proof.
+  A seeder answering a whole-block `OTA_REQ` queues the block's `OTA_PROOF` right behind its DATA (a request
+  for a few missing fragments gets no proof: it went out with the first burst). The fetcher keeps a proof
+  that arrives before its block's data is complete and uses it once the missing fragments land.
+  `OTA_REQ_PROOF` remains the fallback (an older seeder, a lost proof): the fetcher sends it only after a
+  grace of about one packet (airtime + 200 ms, min 500 ms) without the proof. A seeder ignores a
+  `OTA_REQ_PROOF` that crossed its own proactive proof (while that burst is still going out) and answers a
+  later one. Older fetchers simply use the proactive proof when it arrives before their own request. Every node that overheard the block completes it at the
+  same moment, so off the fastlane the fallback request is held a further random 0..2 x airtime (min 1 s; a
+  peer's request heard meanwhile serves it too). The hold is checked on every main-loop pass, not on the 3 s
+  OTA tick (it was: ~3 s per block on a fast channel, seen on the fastlane).
 
 ```
 OTA_NUDGE:         proto_ver(1)  target[6]  manifest_id[4]  flags(1)   # flags bit0 = INSTALL (else fetch only)
@@ -563,6 +572,17 @@ accepted only if it is exactly the update this node runs: a sequential delta who
 leaf and the payload hashes to `payload_hash`; ≤ 512 blocks. `ota status` shows `prev-delta:<mid>`.
 Costs no flash; one hash of the running image at boot.
 
+**nRF52** (single slot, in-place delta, codec 2): the `.mota` is staged bottom-aligned below the bootloader's
+journal page, above the in-place apply workspace (`APP_BASE + INPLACE_MEMORY`), and after applying the
+bootloader only clears its approval (bit-clear, no erase). So the container usually survives the update.
+`ota_open_tail` checks `[APP_BASE, STAGE_TOP)` the same way (in-place accepted here), on the first OTA tick when
+no download owns the staging area. It stops being offered as soon as the staging area is reused: a new
+download or `ota host` import (`OtaStoreFlashNrf52::begin`) or `ota cancel` (`discard`). A container that was
+overwritten or belongs to another update fails the checks and is simply not served.
+
+On both platforms the 4-byte local approval marker is served as `FF FF FF FF` ("not approved"), whatever the
+node itself left there.
+
 `ota config serve delta` (persisted; default `all`) stops a node from offering FULL images on its own: its
 running firmware is not advertised/served and a completed full download is not re-seeded. Deltas are still
 offered (the previous delta above, re-seeded delta downloads, `ota host`), and so is anything the operator
@@ -632,13 +652,15 @@ fetcher[4], seeder[4], tag(2), arg(2); sent **zero-hop**, never relayed, not pas
    1 no fastlane, 2 settings differ (tag), 3 busy. Others stay quiet.
 3. The fetcher takes the first ok offer whose tag matches its own and sends `FL_GO(seeder)`, repeated every
    2.5 s (max 6) until the seeder answers `FL_ACK` — a seeder busy transmitting DATA does not hear a single GO
-   (seen on hardware). From `FL_REQ` until the switch the fetcher holds its own block requests, so the seeder
-   finishes its current DATA burst and listens. No ACK: nobody switches ("neighbour did not confirm the
+   (seen on hardware). From `FL_REQ` until the seeder's `FL_PONG` on the lane the fetcher holds its own block
+   requests, so the seeder finishes its current DATA burst and listens, and on the lane no DATA train collides
+   with PING/PONG (seen on hardware: requests before the PONG made the attempt fail). No ACK: nobody switches ("neighbour did not confirm the
    switch"). The other seeders' offers expire (20 s). Without an ok offer the transfer stays on the main
    channel and `ota config fastlane` shows why, plus `heard r o g a p q`: how many REQ/OFFER/GO/ACK/PING/PONG
    this node has received since boot (tells which side misses what).
-4. The seeder switches once its ACK is out (TX queue empty, at the latest 2.5 s), the fetcher likewise after
-   the ACK. On the fastlane the fetcher sends `FL_PING` every 2 s; the seeder answers `FL_PONG`. No PONG within
+4. The seeder sends `FL_ACK` twice, 600 ms apart, and switches once the second is out (TX queue empty, at the
+   latest 2.5 s): a single lost ACK left the fetcher repeating GO on the main channel to a seeder that had
+   already gone (seen on hardware, ~40 s until the retry). The fetcher switches after the first ACK it hears. On the fastlane the fetcher sends `FL_PING` every 2 s; the seeder answers `FL_PONG`. No PONG within
    15 s (fetcher) / no PING within 20 s (seeder): back to the main channel — this also catches a lost ACK, a
    radio that cannot switch or a frequency offset.
 5. The transfer continues as usual on the fastlane (the `ota config airtime` share does not apply there; the
@@ -650,6 +672,28 @@ On the lane the fetcher re-requests a lost block at least every 6 s (the stalled
 uncapped it doubled past the 30 s stall check after a few lost packets — seen on hardware). A stalled attempt,
 lost contact or an unconfirmed switch is retried after 20 s on the main channel, up to 3 attempts per
 transfer; settings that differ, no fastlane on the neighbour or a refused radio switch are not retried.
+On the lane the proof comes with the data, and a missing one is asked for after the grace only (no random
+spread: nobody else is on the channel), so blocks follow each other back to back.
+Loss recovery on the lane uses the raw packet airtime (no duty-cycle stretch) and runs on every main-loop pass:
+the fetcher re-requests once nothing has been heard for 3 packets + 500 ms (min 1 s, doubled per stalled retry
+up to the 6 s cap), and the seeder's duplicate windows (re-served block, crossed `OTA_REQ_PROOF`) last only as
+long as its burst is on the air (max 800 ms), so that re-request is answered. Seen on hardware before: one lost
+packet cost ~8 s (the 6 s cap checked on the 3 s tick).
+
+**Timing and retries at a glance** (constants in `OtaFastLane.h` / `OtaManager.h`):
+
+| Phase | Who | What | When it gives up |
+|---|---|---|---|
+| Ask | fetcher | `FL_REQ` every 2.5 s, max 6 (`FL_GO_EVERY_MS`, `FL_GO_TRIES`) | 3 s after the last REQ without an ok offer |
+| Go | fetcher | `FL_GO` every 2.5 s, max 6, until `FL_ACK` | "neighbour did not confirm the switch" |
+| Ack | seeder | `FL_ACK` 2 times, 600 ms apart (`FL_ACK_TRIES`, `FL_ACK_EVERY_MS`), then it switches | offer expires after 20 s without GO |
+| Rendezvous | fetcher | `FL_PING` every 2 s (~7), block requests held until `FL_PONG` | no PONG within 15 s (`FL_RENDEZVOUS_MS`) |
+| Rendezvous | seeder | answers each PING with `FL_PONG` | no PING within 20 s (`FL_SEEDER_WAIT_MS`) |
+| Transfer | fetcher | re-request after 3 packets + 500 ms of silence (min 1 s), doubled per stalled retry: 1, 2, 4, 6, 6, 6 s — about 6 retries; any new fragment/proof resets the wait | 30 s without a new block (`FL_IDLE_MS`): "stalled" |
+| Transfer | seeder | serves as usual | 30 s without OTA traffic |
+| Done | fetcher | `FL_DONE` 3 times, 600 ms apart, then back | — |
+| Anything | both | | 10 minutes on the lane (`FL_MAX_MS`) |
+| Next attempt | fetcher | after 20 s on the main channel (`FL_RETRY_AFTER_MS`), max 3 attempts per transfer (`FL_ATTEMPTS`) | then the rest of the transfer stays on the main channel |
 
 Only one fetcher per seeder at a time, so the operator decides how many nodes leave the mesh at once. The radio
 switch is done by the role (`Mesh::otaFastLaneRadio`): repeater and room server; it is refused while

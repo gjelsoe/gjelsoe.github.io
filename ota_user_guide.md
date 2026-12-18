@@ -200,16 +200,21 @@ nodes that hear each other directly can move to a faster side channel and come b
 **same** fastlane on both nodes (repeater or room server):
 
 ```
-ota config fastlane 869.475 125 7 5   # EU: next to the 869.618 MHz mesh channel, ~3.5x faster
+ota config fastlane 869.475 125 5 5   # EU, fastest: ~1 s per 1 KB block (measured, Heltec V4 pair)
+ota config fastlane 869.475 125 7 5   # EU, more range: ~4x faster than the mesh channel
 ota config fastlane                   # show it, with a short code [a3f1] that must match on both nodes
 ota config fastlane off               # turn it off (default)
 ```
 
+Both sit next to the 869.618 MHz mesh channel without overlapping it. SF5 has less range than SF7; check the
+link between the two nodes with `fltest rx lane` / `fltest tx lane` (see `docs/fltest.md`).
+
 The nodes check with each other before they move (the short code must match), and again on the new channel
 before the transfer continues there. If anything does not fit — not set up on the other node, different
 settings, no contact on the new channel — the transfer simply carries on on the normal channel, and
-`ota config fastlane` shows why under `last:`. If it stalled or lost contact, the node tries the fastlane again
-after 20 s (up to 3 times per update). Both nodes are back on the normal channel when the download is
+`ota config fastlane` shows why under `last:`. A lost packet on the fastlane is asked for again after about a
+second (then 2, 4 and 6 s if it keeps failing); after 30 s without a new block the node gives up and goes back.
+If it stalled or lost contact, the node tries the fastlane again after 20 s (up to 3 times per update). Both nodes are back on the normal channel when the download is
 done, after 30 s without progress, and after 10 minutes at the latest. While they are on the fastlane they
 do not repeat normal mesh traffic, so update one node at a time. Downloads that start by themselves
 (autofetch) never use the fastlane.
@@ -269,8 +274,9 @@ memory, checks it, serves it to the mesh and sends the update requests itself (`
 so you can unplug the computer. The USB node must trust your signing key too (`ota key add`), and it keeps one
 update at a time; if it gets an update for itself, that one wins. `ota host` shows what it is doing.
 
-An ESP32 node that was updated with a small update keeps offering that update afterwards (`ota status` shows
-`prev-delta:`), so neighbours that still run the old firmware can get it from this node.
+A node that was updated with a small update keeps offering that update afterwards (`ota status` shows
+`prev-delta:`), so neighbours that still run the old firmware can get it from this node. On nRF52 this lasts
+until the node downloads something new (the update lives in the same flash area).
 
 To update *this* node to a specific update you can see in `ota ls`: `ota update <mid>` (add `fetch` to only
 download it).
@@ -311,8 +317,9 @@ offers it to *its* neighbours too. So a new firmware spreads outward node-to-nod
 hammering the one node that had it first — and no node is ever overloaded, because all of this stays
 lowest-priority and within each node's airtime share (`ota config airtime`).
 
-An ESP32 node that installed a small update (delta) keeps offering that same delta after its restart, so
-neighbours still on the old firmware can fetch it there (`ota` shows `prev-delta:<id>`).
+A node that installed a small update (delta) keeps offering that same delta after its restart, so
+neighbours still on the old firmware can fetch it there (`ota` shows `prev-delta:<id>`) — on ESP32 and, until it
+downloads something else, on nRF52.
 
 ---
 
