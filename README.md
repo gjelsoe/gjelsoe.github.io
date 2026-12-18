@@ -1,53 +1,49 @@
-# `tools/mota/` — OTA Python reference library & build/test tooling
+# MeshCore OTA Push (browser)
 
-The Python side of MeshCore's `.mota` OTA system. It is the **reference implementation** of the wire
-spec ([`docs/ota_protocol.md`](../../docs/ota_protocol.md)) and the **build + test infrastructure** — it is
-no longer a user-facing CLI.
+`mota_push.html` is a single, self-contained page: open it from disk in desktop **Chrome or Edge** (Web
+Serial). No server, no network, no account — the firmware files and your signing key never leave the computer.
 
-> **Want to build / verify / inspect / serve `.mota` from the command line?** Use the standalone
-> [`motatool`](https://github.com/vk496/motatool) Rust CLI (its own repository). It supersedes the old
-> `mota.py` / `mota_seeder.py` (now removed) and produces byte-identical containers. The files here are
-> the spec oracle and the firmware build/test glue.
+It does what vk496's `motatool build` + `motatool serve --nudge` do for format 2, but for this firmware's format 3 ("method A", docs/ota_protocol.md §8.7):
 
-## Setup
+1. **Package** — pick the new firmware (ESP32 `firmware.bin`, nRF52 `firmware.hex`, the build's `.uf2` or DFU
+   `.zip` — same image, EndF included — or a ready `.mota`) and,
+   optionally, the firmware currently installed on the node to get a small delta (`.hex`/`.uf2`/`.zip` → nRF52 in-place,
+   `.bin` → ESP32 sequential). The page builds a format-v3 `.mota` and signs it with your Ed25519 key
+   (`motatool keygen` format: 64 hex chars; the page can also create one). The standalone motatool still builds
+   format 2, which this firmware refuses, so use the page.
+2. **Repeater on USB** — connect any node running OTA firmware; *Start serving* sends `ota folder on` and the
+   page answers its `mota-seeder` requests, so the node relays the package to the mesh.
+3. **Nodes to update** — paste public keys (full or ≥ 12 hex chars). The page sends `ota nudge <key> <mid>` on the
+   node's console, re-sends until the node confirms (`OK nudged`) and until the mesh starts fetching blocks.
 
-Uses the repo's Python venv (`meshcore/`). Dependencies: `detools` (delta), `cryptography` (Ed25519),
-`intelhex` (nRF52 `.hex` handling).
+Each target acts only if it was set up once with `ota key add <your signer public key>` and
+`ota config push trusted` (and installs by itself only with `ota config autoinstall trusted`; with `off` it
+downloads and waits for `ota install`) — it checks the signature before it downloads anything, so no password is involved.
+Keep the page open until the nodes have the update; *Disconnect* sends `ota folder off`.
 
-```bash
-./meshcore/bin/pip install detools cryptography intelhex
+Or click **Hand over to the USB node**: the page sends `ota host <mid>`, the node copies the package into its
+own flash (the page shows the copy from the READs it answers), verifies it and serves it itself; the page then
+sends `ota host nudge <key>` for each target, and the computer can be disconnected (docs/ota_protocol.md §8.8).
+The USB node needs firmware with `ota host` and must trust the signing key too.
+
+## Build and test
+
+```sh
+python3 tools/mota/web/build.py                   # src/ + vendor/ -> mota_push.html (+ dist/ for tests)
+node tools/mota/web/test/core.test.js <fixtures>  # .mota bytes vs motatool, seeder, wire parser, nudger
+node tools/mota/web/test/page.test.js <fixtures>  # Playwright: whole page against a simulated node
 ```
 
-## Files
+Fixtures: `esp_old.bin esp_new.bin nrf_old.bin nrf_new.bin nrf_old.hex nrf_new.hex` (EndF-trailed OTA builds),
+`key.hex`, and the
+motatool references `mt_full.mota` (`--fw esp_new.bin --sign key.hex`), `mt_seq.mota` (`+ --base esp_old.bin --compress crle`: the byte-identity test selects CRLE),
+`mt_ip.mota` (`--fw nrf_new.bin --base nrf_old.bin --patch-type in-place --sign key.hex`).
 
-| File | What |
-|---|---|
-| `motalib.py` | Core logic: multihash, EndF, merkle tree+proofs, manifest/container build/parse/verify. The **reference implementation** of the spec and the unit-test oracle. Imported by everything below. |
-| `pio_endf.py` | **PlatformIO post-build hook** (wired in `platformio.ini`) that injects the `EndF` self-identity trailer into the flashed firmware (`-D ENABLE_OTA`). |
-| `gen_vectors.py` | Generates `test/test_ota/mota_vectors.h` — the cross-check vectors the native C++ tests run against. |
-| `gen_targets.py` | Generates `src/helpers/ota/OtaTargets.h` — the `target_id → env-name` table (every `ENABLE_OTA` env, resolved from `pio project config`). Shared by the firmware and `motatool` so a node can name a target seen over the air without sending the string. Regenerate when the OTA env set changes. |
-| `test_mota.py` | Unit tests for `motalib` (run directly or via pytest). |
+## Third-party code (vendor/)
 
-## Tests
-
-```bash
-./meshcore/bin/python tools/mota/test_mota.py      # EndF, merkle+proofs, full/delta, signing,
-                                                   # tamper detection, approval enforcement
-./meshcore/bin/python tools/mota/gen_vectors.py    # regenerate the native-test cross-check vectors
-./meshcore/bin/python tools/mota/gen_targets.py    # regenerate src/helpers/ota/OtaTargets.h (needs `pio`)
-```
-
-## `EndF` build integration
-
-`EndF` must live in the **flashed** firmware (not just inside the `.mota`), because a node serves its own
-firmware and matches a delta's `base_hash` against its own `EndF`. Wiring (handled by `pio_endf.py`):
-
-- **ESP32 / RP2040** (emit `firmware.bin`): `post:tools/mota/pio_endf.py` in the env's `extra_scripts` plus
-  `-D ENABLE_OTA=1`. The hook appends the 56-byte `EndF` (with `target_id`/`fw_version`/`hw_id`) to the app
-  `.bin` before merge.
-- **nRF52 / STM32** (emit `.hex` → `.uf2`): the same hook rewrites the `.hex` with the trailer at the image
-  end. The byte logic is `motalib.ensure_endf`, used everywhere.
-
-`target_id` = `sha2-256:4(pio_env_name)`, `hw_id` = `-D MOTA_HW_ID`, `fw_version` = parsed from
-`FIRMWARE_VERSION` — so a node (and `motatool`, reading the firmware's `EndF`) auto-discovers identity
-without relying on filenames.
+- `detools-js/` — bsdiff / CRLE / pack-size from detools-js 0.1.0 (MIT, Ahmet Ucar; bsdiff BSD-2 Colin Percival),
+  in the browser adaptation from github.com/mikecarper/MeshCore. See `vendor/detools-js/LICENSE`, `NOTICE.md`.
+- `lzma-js/` — LZMA-JS 2.3.2 compress build (MIT, Nathan Rugg; port of Igor Pavlov's public-domain LZMA SDK),
+  with small marked changes for a 4 KB dictionary and lc/lp/pb 0 — see `vendor/lzma-js/NOTICE.md`.
+- `noble-ed25519/` — @noble/ed25519 2.3.0 (MIT, Paul Miller), npm tarball SHA-256
+  `92ef39271cdf5879b04654907d02697d034f92a52ec9aebc1b36d3cdb634154b`.
