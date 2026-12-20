@@ -5,6 +5,12 @@ written for developers who want to implement an interoperable peer (server, fetc
 in another codebase or project. Everything below is implemented and hardware-verified in this repository;
 where a section names a source file, that file is the authoritative reference for byte-level details.
 
+> **Credit.** The OTA system described here is vk496's work (Valentin Kivachuk Burda): the `.mota` container,
+> the LoRa protocol, the firmware side and the original host tool `motatool` come from his MeshCore branch
+> [`feature/ota-lora`](https://github.com/vk496/MeshCore/tree/feature/ota-lora) and his pull request to
+> MeshCore; the nRF52 in-place apply comes from his `feature/ota-delta-apply` bootloader branch. Format 3, the
+> browser push page and the later fixes in this fork are built on that work.
+
 > **Just want to update your node?** See the plain-language [OTA user guide](ota_user_guide.md) — this
 > document is the technical/wire specification.
 
@@ -33,7 +39,7 @@ where a section names a source file, that file is the authoritative reference fo
 | Staging stores | `OtaStore.h`, `OtaStoreFlashNrf52.*`, `OtaStoreFlashEsp32.*` |
 | Apply | `OtaApply.*`, bootloader `Adafruit_nRF52_Bootloader_OTAFIX` |
 | Device glue (CLI/context) | `OtaCli.cpp`, `OtaContext.h` |
-| Host tooling | [`motatool`](https://github.com/vk496/motatool) (standalone Rust CLI: build/verify/inspect/serve); `tools/mota/` (Python reference lib `motalib.py` + build/test glue) |
+| Host tooling | `tools/mota/web/mota_push.html` (browser: build/sign format 3, serve over USB serial, nudge, hand over); `tools/mota/` (Python reference lib `motalib.py` + build/test glue). The standalone [`motatool`](https://github.com/vk496/motatool) is still format 2 and does not interoperate with this firmware. |
 
 ---
 
@@ -157,7 +163,7 @@ off  size   field            notes
 20   8      merkle_root      sha2-256:8 over PAYLOAD blocks (§6); its first 4 bytes are the manifest_id
 28   32     image_hash       sha2-256:32 of the reconstructed image — SECURITY anchor
 60   32     payload_hash     sha2-256:32 of PAYLOAD — checked before a download is COMPLETE / re-seeded
-92   1      codec_id         0=full/raw, 1=detools-sequential, 2=detools-in-place, 3=detools-sequential+LZMA
+92   1      codec_id         0=full/raw, 1=detools-sequential, 2=detools-in-place, 3=detools-sequential+LZMA, 4=detools-in-place+LZMA
 93   32     hw_id            NUL-padded ASCII hardware tag (e.g. "RAK4631"); same tag => bootable-compatible.
                              SIGNED. Applier refuses a mismatch (brick-safety); empty on either side = skip.
 125  8      base_hash        sha2-256:8 of the BASE image's BODY (== that build's EndF.body_hash). 0 if FULL.
@@ -203,6 +209,7 @@ cover `approval` or `leaves[]`:
 | 1 | detools **sequential** | random read of base + sequential write of result → ESP32 A→B inactive slot. |
 | 2 | detools **in-place** | bounded scratch; rewrites the app region in place → nRF52 single-slot. |
 | 3 | detools **sequential + LZMA** | codec 1's CRLE patch wrapped in an "LZMA alone" stream → ESP32 A/B. |
+| 4 | detools **in-place + LZMA** | codec 2's CRLE patch wrapped the same way → nRF52, bootloader with codec 4. |
 
 For deltas, `base_hash` = the base build's `EndF.body_hash` (sha2-256:8 of its BODY). A node applies a
 delta only if `base_hash` matches its own `EndF.body_hash`. After applying, the result MUST hash
@@ -210,7 +217,7 @@ delta only if `base_hash` matches its own `EndF.body_hash`. After applying, the 
 
 **A fetcher only requests firmware it can apply.** Each node declares the codec(s) it can apply
 (`set_apply_codec`/`_codec2`/`_codec3`): ESP32 accepts `full` + `sequential` (+ `in-place`, + `sequential+LZMA`), nRF52 accepts
-`full` + `in-place`. `CODEC_FULL` is always acceptable. A `.mota` with an unsupported codec is rejected at
+`full` + `in-place` (+ `in-place+LZMA` when its bootloader's `codec_mask` has bit 4). `CODEC_FULL` is always acceptable. A `.mota` with an unsupported codec is rejected at
 discovery time, before any blocks are requested.
 
 **Codec 3 (LZMA wrapper).** When code moves (almost every real change), bsdiff's diff stream is full of small
@@ -220,10 +227,23 @@ from 225 to 49 blocks (229,567 → 49,988 B). The payload is an *LZMA alone* str
 (uint64 LE; an end marker after the data is allowed), then LZMA1 data. Unwrapped, it is exactly the codec-1
 CRLE patch, so the apply path (detools, base check, `image_hash`) is unchanged; the node unwraps on the fly
 (`OtaLzma.h`, LzmaDec from the 7-Zip/LZMA SDK, ~9 KB heap) and refuses a dictionary above 64 KB. `merkle_root`
-and `payload_hash` cover the wrapped bytes (what travels). Packagers choose per package (`motatool build
---compress auto`, the browser page's "Compression: Automatic"): the smaller of codec 1 and codec 3 — CRLE wins
-when almost nothing changed (a version-string-only delta: 132 B CRLE vs 151 B LZMA). nRF52 keeps codec 2 (its
-bootloader decodes CRLE only); a node that doesn't accept codec 3 never fetches it.
+and `payload_hash` cover the wrapped bytes (what travels). Packagers choose per package (the browser
+page's "Compression: Automatic"): the smaller of codec 1 and codec 3 — CRLE wins
+when almost nothing changed (a version-string-only delta: 132 B CRLE vs 151 B LZMA). A node that doesn't accept
+codec 3 never fetches it.
+
+**Codec 4 (LZMA wrapper, nRF52).** The same wrapper around codec 2's CRLE in-place patch, with the same fixed
+settings (props 0x00, 4 KB dictionary, real size in the header). The OTAFIX bootloader unpacks it while it
+applies, with a small decoder fixed to those settings (`ota_lzma.c`, ~1.2 KB of code, ~8.6 KB of RAM; the same
+file is `src/helpers/ota/lzma/ota_lzma.c` here): the payload is read straight from the staged container and
+detools pulls the decoded patch through it, also when an interrupted apply resumes (decoded again from the start).
+The bootloader announces it with bit 4 in `codec_mask` (`ota self`: `codecs=0x14`); only then does the node
+accept codec 4. Before it approves, the app decodes the whole stream once with that decoder
+(`OtaInplaceLzma.h`): the bootloader can only notice a broken stream after its commit point. A header the decoder
+cannot use is refused by the bootloader before any write (`blrc` `0xBD`). Staging limits (§12) apply to the
+staged, compressed container. Measured on a T096: 18.13.16 → 19.0.1 drops from 157,038 B (codec 2) to 81,589 B,
+which fits the normal staging area. The page's "Compression: Automatic" picks the smaller of codec 2 and 4;
+"Off" keeps codec 2 for nodes whose bootloader predates codec 4.
 
 Compression is internal to the detools patch and must be supported by the applier. Patches are produced by
 **detools 0.53.0** (`tools/mota` → `detools.create_patch`) and decoded on-device by detools' embeddable C
@@ -342,7 +362,7 @@ so the periodic beacon stays tiny regardless of catalog size:
 
 **Tier 1 — `OTA_ADV` beacon** (11 bytes, constant). Flooded as a short burst at boot, then every
 `advert_mins` minutes (default 24h; runtime-tunable via `ota config advert`, `0` disables the periodic
-re-advertise). It is also emitted immediately whenever the served set changes (e.g. a `motatool` folder is
+re-advertise). It is also emitted immediately whenever the served set changes (e.g. a host folder is
 attached/detached), so peers learn about newly-available firmware without waiting for the next interval:
 
 ```
@@ -418,10 +438,10 @@ OTA_GET_LEAVES:    manifest_id[4]  want_mask(uint16)   # bit k = send leaves fra
 OTA_LEAVES:        manifest_id[4]  frag_idx(1)  frag_total(1)  bytes[]      # up to OTA_LEAVES_FRAG=176 leaf bytes
 ```
 
-- **Warm-start / leaf-diff (`OTA_GET_LEAVES`/`OTA_LEAVES`) — motatool folder-capture only.** Capturing a
-  device's firmware into a `motatool serve` folder is slow (a full image is hundreds of blocks). Because
+- **Warm-start / leaf-diff (`OTA_GET_LEAVES`/`OTA_LEAVES`) — host folder-capture only.** Capturing a
+  device's firmware into a host folder is slow (a full image is hundreds of blocks). Because
   builds here are non-deterministic, you cannot reproduce the exact target on the host — but a *similar*
-  build (e.g. a fresh recompile) is ~99% identical. So `motatool serve --seed <similar.mota>` stages that
+  build (e.g. a fresh recompile) is ~99% identical. So the host, given a seed `<similar.mota>`, stages that
   build's payload into the destination `.part`, and `ota pull <#> folder validate` makes the fetcher (1) bulk-
   fetch the target's `leaves[]` via `OTA_GET_LEAVES`/`OTA_LEAVES` (bitmap-fragmented with a `want_mask`, same
   anti-burst rule as `OTA_MANIFEST`), (2) recompute the merkle root from them and check it equals the
@@ -507,7 +527,7 @@ All serving stays reactive and lowest-priority, so seeding never competes with r
 ### 8.7 Targeted update (`OTA_NUDGE`, "method A")
 
 Updating *one* chosen node (or a short list) without an admin login: the operator's node — typically a
-repeater on USB running `motatool serve --dir … --nudge <pubkey>` — seeds the `.mota` and floods an
+repeater on USB driven by the browser push page (`tools/mota/web/mota_push.html`) — seeds the `.mota` and floods an
 `OTA_NUDGE`. The packet carries no credential; it is only a hint. Authorisation is the `.mota`'s signature:
 
 1. A node ignores every nudge unless it opted in with **`ota config push trusted`** (persisted; default
@@ -519,12 +539,13 @@ repeater on USB running `motatool serve --dir … --nudge <pubkey>` — seeds th
    (`ota_manifest_gate`). Any failure ends the one-shot (state FAILED): an untrusted or forged nudge costs
    the target one manifest fetch, never a firmware download.
 4. The transfer is then an ordinary swarm fetch (resumable, root + `payload_hash` verified). With `INSTALL`
-   set, the node installs once COMPLETE, subject to the normal gates (boot guard not pending, codec/base
+   set, the node installs once COMPLETE only if `autoinstall` is `trusted` (with `off` it holds the
+   download for `ota install`), subject to the normal gates (boot guard not pending, codec/base
    checks, not previously rejected).
 
 A node busy with a *different* transfer refuses a nudge (an admin `ota update` instead resets the session).
 A nudge for the `manifest_id` already in progress just refreshes it. The nudge is not acknowledged, so the
-sender re-sends it until it sees the target fetching (motatool does this). Spoofing a nudge gains nothing:
+sender re-sends it until it sees the target fetching (the push page does this). Spoofing a nudge gains nothing:
 it can only make a node fetch an update its own allowlist already trusts.
 
 ### 8.8 Hosting (`ota host`): the USB node takes over
@@ -573,7 +594,7 @@ leaf and the payload hashes to `payload_hash`; ≤ 512 blocks. `ota status` show
 Costs no flash; one hash of the running image at boot.
 
 **nRF52** (single slot, in-place delta, codec 2): the `.mota` is staged bottom-aligned below the bootloader's
-journal page, above the in-place apply workspace (`APP_BASE + INPLACE_MEMORY`), and after applying the
+journal page (low or high layout, §12), above the in-place apply workspace (`APP_BASE + INPLACE_MEMORY`), and after applying the
 bootloader only clears its approval (bit-clear, no erase). So the container usually survives the update.
 `ota_open_tail` checks `[APP_BASE, STAGE_TOP)` the same way (in-place accepted here), on the first OTA tick when
 no download owns the staging area. It stops being offered as soon as the staging area is reused: a new
@@ -712,11 +733,11 @@ comes up on the normal radio settings.
 - **`target_id` vs `hw_id`** — complementary, not redundant: `target_id` is the fetch-routing key
   (hw + role + partition); `hw_id` is the human-readable brick-safety key (hardware only). Same board, two
   roles ⇒ same `hw_id`, different `target_id`.
-- **Naming a `target_id` locally:** only the 4-byte `target_id` ever travels on the wire. To show *which*
-  board/role a target is, a node (and `motatool`) reverse-looks-it-up in `src/helpers/ota/OtaTargets.h` —
-  a generated `target_id → env-name` table covering every `ENABLE_OTA` env (`tools/mota/gen_targets.py`,
-  resolved from `pio project config`). So `ota ls` can render `[Heltec_v3_repeater]` for a neighbour's
-  beacon without the string being transmitted. Unknown ids show as `other hw` / `N/A`.
+- **Naming a `target_id` locally:** only the 4-byte `target_id` ever travels on the wire. A build knows only
+  its own env name (`MOTA_ENV_NAME`, defined by `tools/mota/pio_endf.py`), so `ota status` names this node's
+  target and `ota ls` shows a neighbour's as `[hw <id>]` (or `yours`). On the host,
+  `tools/mota/gen_targets.py <id>` names an id (every `ENABLE_OTA` env, resolved from `pio project config`).
+  (A table of every env in the firmware cost ~16 KB of flash and was dropped.)
 - **`fw_version`:** packed comparable uint32 (`MAJOR<<24 | MINOR<<16 | PATCH<<8 | pre`); also self-described
   in EndF. `ota ls` decodes it for display and flags each update `[yours]` / `[other hw]` / `[?]` by
   comparing the advertised `target_id` to the node's own.
@@ -775,9 +796,11 @@ blocks) and streams payload blocks from the source on demand; proofs are generat
 ### 10.2 The `mota-seeder` transport (`MotaSeederProto.h`)
 
 A `MotaSource` is fed by a host that serves a folder over the device's **USB serial** (the same console the
-CLI uses — no extra hardware) or, on an ESP32 WiFi companion, over **WiFi (TCP)**. The host is the
-standalone Rust tool [`motatool`](https://github.com/vk496/motatool) (`motatool serve --serial <port>` /
-`--tcp <host[:port]>`, which also builds + verifies + inspects `.mota`). The device only emits request frames *while
+CLI uses — no extra hardware) or, on an ESP32 WiFi companion, over **WiFi (TCP)**. The host in this
+repository is the browser push page `tools/mota/web/mota_push.html` (Web Serial; it answers `COUNT` /
+`DESCRIBE` / `READ` but not the capture ops, and has no TCP transport). The standalone
+[`motatool`](https://github.com/vk496/motatool) (`serve --serial` / `--tcp`, incl. capture) implements this
+transport but still speaks format 2, so it does not work with this firmware. The device only emits request frames *while
 actively serving a fetch*, and reads the reply synchronously, so over the shared USB console binary frames
 coexist with the text CLI/logs (resync on magic + checksum). Little-endian, XOR-checksummed:
 
@@ -797,7 +820,7 @@ Device CLI: `ota folder on` (attach + announce), `ota folder` (list), `ota folde
 `OTA_FOLDER_SERIAL` (default stream = console `Serial`; override `OTA_FOLDER_SERIAL_STREAM` + define
 `OTA_FOLDER_SERIAL_BEGIN` for a dedicated UART). On an ESP32 WiFi companion the node also runs a second
 `WiFiServer` on a **dedicated seeder port** (`OTA_SEEDER_TCP_PORT`, default `5001`), separate from the
-companion app port (`TCP_PORT`, default `5000`) — so `motatool serve --tcp` can feed updates while a phone
+companion app port (`TCP_PORT`, default `5000`) — so a TCP seeder host can feed updates while a phone
 app stays connected. The node auto-attaches the source when a seeder client connects and detaches when it
 closes (no `ota folder on` needed over TCP). Verified on hardware: a RAK4631 relays a host folder to a
 Heltec V3 over one USB cable, and a host feeds a Heltec V3 over WiFi (`:5001`) while the companion serves a
@@ -808,10 +831,10 @@ phone on `:5000` — every block merkle-checked.
 resync framing above exists for the shared USB-UART (an unframed byte stream); it is harmless over a
 reliable stream and the **WiFi (TCP)** transport reuses it as-is — both ends just treat the socket as a
 byte stream (on-device, `SerialMotaSource` runs verbatim over an Arduino `Stream`-compatible `WiFiClient`;
-`motatool`'s `TcpTransport` mirrors its `SerialTransport`). A future framed link such as **BLE GATT** (an
+in `motatool`, `TcpTransport` mirrors `SerialTransport`). A future framed link such as **BLE GATT** (an
 Android phone relaying a folder) could carry the same ops with no magic/checksum at all — a request
 characteristic write delivers `op + args`, the reply notifies `status + payload`. `motatool` reflects this
-split: a transport-free `SeederCore` (the catalog logic) under a swappable framing/transport layer.
+split (format 2 only, see above): a transport-free `SeederCore` (the catalog logic) under a swappable framing/transport layer.
 
 ---
 
@@ -877,6 +900,22 @@ ota dev ...                        bring-up helpers (stage/recv/serve/verify)
   every combination ends in the new image (or, before the commit point, the untouched old one).
   Compatibility: an older bootloader finds the new app's container (it just scans below `FS_START`); an
   older app's container overlaps the journal page, so a journalling bootloader refuses it (nothing applied).
+
+  **High staging (bootloader feature `MOTA_BL_FEAT_HIGH_STAGE`, 0x02).** Repeater and sensor builds create
+  no ExtraFS, so `0xD4000..0xED000` is free. There the app stages below `MOTA_NRF52_STAGE_TOP_HIGH` (0xEC000,
+  the page under InternalFS, which is then the journal) and requests the apply with `GPREGRET = 0x6B` instead
+  of `0x6A`. Room for a staged in-place delta: 188,416 B instead of 86,016 B (S140 v6; 4 KB less on v7).
+  The app uses it only when all three agree (`mota_nrf52_stage_top`): the role overrides
+  `mota_nrf52_role_keeps_extrafs_free()`, the link map's `__flash_arduino_end` reaches InternalFS (an
+  `*_extrafs` ldscript ends at 0xD4000), and the bootloader announces the feature. The bootloader cannot see
+  the role, so it uses the high layout only on a `0x6B` request or when a high journal is already active;
+  a low request never scans, erases or writes above `0xD3000`, and a high journal that names no valid
+  container is left untouched (on a companion that page is ExtraFS data). `ota` shows `bl:…+high`.
+
+  **Workspace check.** The bootloader rebuilds the image in `[APP_BASE, APP_BASE + memory_size)` (the
+  `--inplace-memory` in the detools header) while it reads the patch from the container, so the container
+  must start at or above that end. A larger delta is staged lower; the app refuses to approve it ("update too
+  large to install here") and the bootloader refuses it before the commit point (`blrc` `0xBC`).
 
 The signature proves author authenticity; `approval` proves local owner consent — both required to apply.
 
