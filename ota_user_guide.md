@@ -88,6 +88,10 @@ long ago it was seen. The fit marker:
 - **[other hw]** — a different board or role (e.g. a companion image, or another board). Don't install it.
 - **[?]** — can't tell (a build with no target id set, e.g. a bare IDE build rather than a release build).
 
+If the automatic download looked at an update and left it, the row says why, e.g. `[skipped: older]`,
+`[skipped: other base]` (a small update made from other firmware than this node runs) or `[skipped: failed here]`
+(it was tried on this node and did not work). You can still choose it yourself with `ota get`.
+
 Run it again after a few seconds — discovery happens in the background, so the list fills in. Nothing is
 downloaded yet; this is just looking around. (`ota neighbors` / `ota updates` also work.)
 
@@ -106,7 +110,8 @@ available (stage here, then `ota install`). **`folder`** appears only while a ho
 attached (it shows the link, e.g. `folder: tcp 192.168.4.5`); it streams the firmware straight onto the
 host folder — nothing is staged on this node. That's how you grab an **exact copy of another device's
 firmware** off the mesh (to a `.mota` file) so you can later build a *delta* against firmware you don't
-otherwise have. (`ota get` is an alias.)
+otherwise have. (`ota get` is an alias.) The other device must offer its own firmware for this: run
+`ota config serve all` on it first (`ota config serve delta` afterwards).
 
 > **Host needed for `folder`:** the host must answer the capture requests (`OP_STAT`/`BEGIN`/`WRITE`/`SREAD`/`FIN`,
 > see [the protocol spec §10.2](ota_protocol.md)). The browser push page does not (it only serves), and the
@@ -193,12 +198,14 @@ automation (e.g. for a remote node you can't easily reach), you can opt in. Thes
 ota config autofetch any        # auto-DOWNLOAD any compatible update for this node (still won't install)
 ota config autofetch signed     # auto-download only signed updates
 ota config autofetch off        # back to manual (default)
+                                # (switching it on also looks again at the updates already found)
 
 ota config autoinstall trusted  # auto-INSTALL a downloaded update IF it's signed by a key you trust
 ota config autoinstall off      # never auto-install (default)
 
 ota config advert 1440          # re-advertise this node every N minutes (default 1440 = 24h)
-ota config advert 0             # disable periodic re-advertise (still advertises briefly at boot)
+ota config advert 0             # disable periodic re-advertise (still advertises briefly at boot, and answers
+                                # a neighbour that has just booted)
 
 ota config hops 3               # how far OTA travels: accept from / relay up to N repeater hops (default 3)
 ota config hops 0               # only exchange OTA with directly-connected nodes (never relay)
@@ -206,8 +213,8 @@ ota config hops 0               # only exchange OTA with directly-connected node
 ota config push trusted         # let an operator push ONE update to this node by name (see below)
 ota config push off             # ignore such requests (default)
 
-ota config serve delta          # only offer small updates (deltas), never this node's full firmware
-ota config serve all            # also offer this node's own full firmware (default)
+ota config serve delta          # only offer small updates (deltas), never this node's full firmware (default)
+ota config serve all            # also offer this node's own full firmware (about 1 MB on ESP32)
 
 ota config airtime 10           # OTA may use 10 % of this node's airtime budget (`set af`) (default)
 ota config airtime off          # no OTA limit, e.g. during a planned update on its own frequency
@@ -223,7 +230,8 @@ ota config                      # show the current settings
 airtime budget for OTA (own packets and passing on other nodes' OTA). A small update hardly notices; a large one
 is spread out over hours (roughly 25 blocks per hour with the default `af 1`, 5 per hour with `af 9`, at SF8 /
 62.5 kHz). `ota` shows `air:used up` while a node waits for its share to refill. Commands you type yourself
-(`ota nudge`, `ota get`, …) always send their own packet.
+(`ota nudge`, `ota get`, …) always send their own packet. A node never uses more than about a minute of saved-up
+airtime for updates in one go.
 
 **Fastlane.** A transfer you start yourself (`ota update`, a nudge from the push page, `ota get`) between two
 nodes that hear each other directly can move to a faster side channel and come back when it is done. Set the
@@ -234,6 +242,8 @@ ota config fastlane 869.475 125 5 5   # EU, fastest: ~1 s per 1 KB block (measur
 ota config fastlane 869.475 125 7 5   # EU, more range: ~4x faster than the mesh channel
 ota config fastlane                   # show it, with a short code [a3f1] that must match on both nodes
 ota config fastlane off               # turn it off (default)
+ota config fastlane log               # what happened in the last attempt (run it on both nodes)
+ota config fastlane airtime 50        # use at most 50 % of the node's airtime budget there (default 100)
 ```
 
 Both sit next to the 869.618 MHz mesh channel without overlapping it. SF5 has less range than SF7; check the
@@ -244,7 +254,7 @@ before the transfer continues there. If anything does not fit — not set up on 
 settings, no contact on the new channel — the transfer simply carries on on the normal channel, and
 `ota config fastlane` shows why under `last:`. A lost packet on the fastlane is asked for again after about a
 second (then 2, 4 and 6 s if it keeps failing); after 30 s without a new block the node gives up and goes back.
-If it stalled or lost contact, the node tries the fastlane again after 20 s (up to 3 times per update). Both nodes are back on the normal channel when the download is
+If it stalled, lost contact or found no neighbour that was ready, the node tries the fastlane again after 20 s (up to 3 times per update). Both nodes are back on the normal channel when the download is
 done, after 30 s without progress, and after 10 minutes at the latest. While they are on the fastlane they
 do not repeat normal mesh traffic, so update one node at a time. Downloads that start by themselves
 (autofetch) never use the fastlane.
@@ -304,7 +314,16 @@ update at a time; if it gets an update for itself, that one wins. `ota host` sho
 
 A node that was updated with a small update keeps offering that update afterwards (`ota status` shows
 `prev-delta:`), so neighbours that still run the old firmware can get it from this node. On nRF52 this lasts
-until the node downloads something new (the update lives in the same flash area).
+until the node downloads something new (the update lives in the same flash area). `ota prev off` stops it until
+the next reboot.
+
+Several nodes that download the same update help each other: a node keeps the parts it hears others ask for.
+`ota status` counts them as `shared:n`. If all your nodes hear each other directly, `ota config hops 0` on each of
+them stops them from repeating every update packet, which roughly halves the airtime (`ota config hops 3` = default).
+
+`[skipped: failed here]` in `ota ls` means that this update was rolled back or refused on this node, so it is not
+downloaded automatically again. This also happens when you put the node back to the old version yourself (`ota boot
+rollback`, or an nRF52 flashed over USB). `ota boot clear` forgets it, and the node may download it again.
 
 To update *this* node to a specific update you can see in `ota ls`: `ota update <mid>` (add `fetch` to only
 download it).
@@ -324,7 +343,8 @@ remote area.
    *Start serving* (the page sends `ota folder on`). The page answers the node's requests; your node then
    advertises those updates to neighbours, who can `ota get` them like any other.
 
-To stop, click *Disconnect* (the page sends `ota folder off`), or run `ota folder off` on the node. `ota folder` on its own lists what your node is offering.
+To stop, click *Disconnect* (the page sends `ota folder off`), or run `ota folder off` on the node. If the page is
+closed or the cable is pulled, the node stops offering the folder by itself within about a minute. `ota folder` on its own lists what your node is offering.
 
 ### Everyone helps share
 
@@ -365,10 +385,12 @@ that only contains what changed). You get them by:
 | Download update #1 | `ota get 1` |
 | Cancel a download | `ota cancel` |
 | Install a finished download | `ota install` |
+| Install an older bootloader on purpose (nRF52) | `ota install force` |
+| Stop offering the update this node was updated with (until reboot) | `ota prev off` |
 | Turn on auto-download | `ota config autofetch any` |
 | (auto-download never takes a full image of the version the node already runs — use `ota get` for that) | |
 | Turn on auto-install (trusted only) | `ota config autoinstall trusted` |
-| Only offer small updates (deltas), never this node's full firmware | `ota config serve delta` |
+| Also offer this node's own full firmware, e.g. so someone can copy it | `ota config serve all` (default: `delta`) |
 | Limit how much airtime OTA may use (share of the node's duty cycle, `set af`) | `ota config airtime 10` (default; `off` = no OTA limit) |
 | Move a transfer you start to a faster side channel (both nodes) | `ota config fastlane 869.475 125 7 5` (EU) |
 | Send OTA in a region, so repeaters that only pass scoped floods relay it | `ota config region <name>` (`*` = unscoped) — set it on every node that sends or fetches |
