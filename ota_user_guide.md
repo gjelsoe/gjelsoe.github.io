@@ -90,7 +90,9 @@ long ago it was seen. The fit marker:
 
 If the automatic download looked at an update and left it, the row says why, e.g. `[skipped: older]`,
 `[skipped: other base]` (a small update made from other firmware than this node runs) or `[skipped: failed here]`
-(it was tried on this node and did not work). You can still choose it yourself with `ota get`.
+(it was tried on this node and did not work), `[skipped: full image]` (an nRF52 node only installs small updates) or
+`[skipped: other one ready]` (a better one is downloaded and waits for `ota install`: a higher version, or signed by a
+key in `ota key`). You can still choose it yourself with `ota get`.
 
 Run it again after a few seconds — discovery happens in the background, so the list fills in. Nothing is
 downloaded yet; this is just looking around. (`ota neighbors` / `ota updates` also work.)
@@ -135,6 +137,12 @@ just means those blocks are fetched over the radio (correct result, only slower)
 The node fetches in the background, **at low priority**, a piece at a time — possibly from several
 neighbours at once. Check progress with `ota status`. You can keep using your node normally meanwhile.
 
+If the node that offers the update disappears, the download asks for about an hour and is then **paused** (`ota status`:
+`paused (nobody offers it)`). What was downloaded is kept, and it goes on by itself when someone offers the update again.
+Meanwhile the node can fetch a newer one. An `ota get` or `ota update` for something that nobody has is dropped after an
+hour. On ESP32, `ota get` and `ota update` answer `new firmware still on trial` for about 10 minutes after an update: the
+download would overwrite the old firmware that the node may have to go back to. `ota boot ok` ends the trial at once.
+
 If a `folder` pull loses its link mid-transfer, `ota status` shows **paused** — the host keeps the
 partial and the pull resumes (filling only what's missing) the moment you reconnect the host; it never
 falls back to flash. To **stop** a download you no longer want:
@@ -166,7 +174,7 @@ automatically.)
 After it reboots, run `ota status` to confirm the new version.
 
 > **nRF52 repeater or sensor: updating the bootloader.** With the current MeshCore bootloader (`ota self`
-> shows `bootloader 0.9.2 heltec_t096 …` and `codecs=0x34`) a repeater or sensor can also receive a new
+> shows `bootloader 0.9.2 heltec_t096 …`, or `0.9.2-mota3.2.4` from that release on, and `codecs=0x34`) a repeater or sensor can also receive a new
 > bootloader over the air. Build the package in the push page from the bootloader's `.hex` or `update-*.uf2`;
 > it must be signed by a key the node trusts. The node downloads it like any update (`ota ls` shows it as
 > `bootloader [your board]`) but never installs it by itself, also not with `autoinstall trusted` or an install

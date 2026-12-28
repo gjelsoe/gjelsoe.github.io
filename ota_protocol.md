@@ -263,8 +263,8 @@ where `board` is the bootloader's `BOARD` (`make BOARD=heltec_t096`), so autofet
 one. `fw_version` = the bootloader version packed like a firmware version (0.9.2 → `0x00090200`).
 
 The bootloader's `MOTABLDR` marker grows to 48 bytes with feature bit `0x04` (EXT): `sd_version` (u16, 0x0611 =
-S140 6.1.1), 2 reserved bytes, `bl_version` (u32, major << 16 | minor << 8 | patch) and `board` (24 bytes, zero
-padded). The USB VID/PID is not used to identify the board: boards share them (T096, T1 and T114 are all
+S140 6.1.1), `release` (u16, `X << 8 | Y << 4 | Z` of the OTAFIX tag `...-motaX.Y.Z`, 0 = unknown: every bootloader
+before mota3.2.4), `bl_version` (u32, major << 16 | minor << 8 | patch) and `board` (24 bytes, zero padded). The USB VID/PID is not used to identify the board: boards share them (T096, T1 and T114 are all
 239A:0071). A bootloader with codec 5 sets bit 5 in `codec_mask` (`codecs=0x34`).
 
 A node accepts codec 5 only if it is a repeater or sensor build (`mota_nrf52_role_keeps_extrafs_free()`) and its
@@ -276,7 +276,8 @@ RAM, reset handler in the region), the new image's marker (EXT, same board and S
 bootloader, `apply_abi` ≥ 3, codecs 2, 4 and 5, journal) and that it differs from the running bootloader. There is no base
 or workspace check. The app also refuses a bootloader with a lower `bl_version` than the running one, unless the
 operator types `ota install force` (skipped when either version is 0 = unknown); force skips no other check.
-The bootloader itself does not compare versions.
+Bootloaders with the same `bl_version` are compared by `release`, again only when both are known. The bootloader
+itself does not compare versions.
 
 The bootloader repeats those checks (and `image_hash`) before it writes anything, clears the approval, and calls
 `SD_MBR_COMMAND_COPY_BL` with the staged image. The MBR finishes the copy across a power cut (its parameter page)
@@ -599,6 +600,17 @@ be needlessly slow and centralized. Mitigations (all in `OtaManager`, reusing th
   A request repeated within 5 minutes of our answer (`OTA_ANSWER_REPEAT_MS`) means the answer was lost, perhaps to a
   holder we do not know of: then the slot is random. The holder with the lowest id, and a holder that knows of no
   other, answer a new request at once. Nothing changes on the wire. Not used on the fastlane.
+- **A source that disappears.** After `OTA_PARK_RETRIES` (30, about an hour) block requests in a row without any answer
+  the fetcher parks the transfer: progress is written to flash and the requests stop (state PAUSED, `parked()`). It goes
+  on when an `OTA_HAVE` lists the mota again or its `OTA_DATA` is heard; besides beacons, the node asks its known sources
+  after 1, 2, 4 ... 24 h. Waiting for its own airtime share does not count. While parked, the normal policy applies to
+  everything else (an operator's request is set aside and restored on resume); autofetch replaces the parked transfer
+  only with the same or a higher version, or with one signed by a trusted key if the parked one is not (an operator's
+  parked transfer never with a lower version). Autofetch does not use a host folder as its store.
+- **Refused or superseded.** When autofetch refuses a manifest it looks through the catalog for another row that fits. A
+  completed automatic download is only replaced by a higher version or, first of all, by a mota whose signer is trusted
+  if its own is not. A request (`ota get`, `ota update`, nudge) whose manifest never arrives ends after 1 h
+  (`OTA_REQUEST_TTL_MS`), for a nudge after 10 min (`OTA_NUDGE_TTL_MS`).
 - **Serve de-dup.** A holder about to serve a block it just overheard *another* holder broadcast suppresses
   its own send (`OTA_SERVE_SUPPRESS_MS`), so multiple sources of one mota don't duplicate-broadcast it.
 
@@ -626,10 +638,13 @@ repeater on USB driven by the browser push page (`tools/mota/web/mota_push.html`
    download for `ota install`), subject to the normal gates (boot guard not pending, codec/base
    checks, not previously rejected).
 
-A node busy with a *different* transfer refuses a nudge (an admin `ota update` instead resets the session).
+A node busy with a *different* transfer that an operator or a nudge asked for, or still looking for one, refuses a nudge
+unless that has gained nothing for 10 minutes (an admin `ota update` instead resets the session). A nudge does replace
+an automatic transfer. The one-shot is only for the node's own target or its board's bootloader image.
 A nudge for the `manifest_id` already in progress just refreshes it. The nudge is not acknowledged, so the
-sender re-sends it until it sees the target fetching (the push page does this). Spoofing a nudge gains nothing:
-it can only make a node fetch an update its own allowlist already trusts.
+sender re-sends it until it sees the target fetching (the push page does this). A spoofed nudge
+can only make a node fetch an update its own allowlist already trusts; one for a `manifest_id` that nobody has holds up
+autofetch for up to 10 minutes each time.
 
 ### 8.8 Hosting (`ota host`): the USB node takes over
 
@@ -1001,11 +1016,13 @@ ota dev ...                        bring-up helpers (stage/recv/serve/verify)
   **Power-safe apply (bootloader feature `MOTA_BL_FEAT_JOURNAL`, marker byte 12).** The page just below
   `FS_START` (`MOTA_NRF52_JOURNAL` = 0xD3000) belongs to the bootloader; the app stages strictly below it
   (`MOTA_NRF52_STAGE_TOP`). At the commit point the bootloader, in this order: (1) erases the journal and
-  writes `"MJNL"`, the container address and `image_hash[0..8)`; (2) clears `approval` by bit-clearing in
+  writes the container address and `image_hash[0..8)`, and the magic `"MJN2"` last, so a power cut in between
+  leaves no journal; (2) clears `approval` by bit-clearing in
   place (never an erase — an erase there could wipe the container header on a power cut); (3) marks the app
   invalid in the bootloader settings, so a half-patched image is never booted. Each completed detools
-  in-place step clears one bit of the journal bitmap (NOR-safe, no erase), after the step's page writes are
-  flushed. On every boot — *before* the DFU-mode decision, which would otherwise park in BLE DFU — an
+  in-place step sets its own journal word to 0 (no erase; the nRF52840 allows two writes to a word between erases),
+  after the step's page writes are flushed. Up to mota3.2.3 the magic was `"MJNL"`, written first, with one *bit* per
+  step; a newer bootloader ignores such a page. On every boot — *before* the DFU-mode decision, which would otherwise park in BLE DFU — an
   unfinished journal resumes the apply (detools skips completed steps), re-verifies `image_hash` and commits
   the settings; a journal that names no valid container is abandoned (→ DFU, code `0xBA`). Verified on the
   host by cutting power before every flash operation, and again at every operation of the resumed apply:
@@ -1022,7 +1039,7 @@ ota dev ...                        bring-up helpers (stage/recv/serve/verify)
   `*_extrafs` ldscript ends at 0xD4000), and the bootloader announces the feature. The bootloader cannot see
   the role, so it uses the high layout only on a `0x6B` request or when a high journal is already active;
   a low request never scans, erases or writes above `0xD3000`, and a high journal that names no valid
-  container is left untouched (on a companion that page is ExtraFS data). `ota` shows `bl:…+high`.
+  container is left untouched (on a companion that page is ExtraFS data) and does not hold back a new request. `ota` shows `bl:…+high`.
 
   **Workspace check.** The bootloader rebuilds the image in `[APP_BASE, APP_BASE + memory_size)` (the
   `--inplace-memory` in the detools header) while it reads the patch from the container, so the container
