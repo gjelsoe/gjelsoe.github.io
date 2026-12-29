@@ -12,8 +12,9 @@ install it. (For the technical wire format, see [the OTA protocol spec](ota_prot
 > bootloader side much further in his own branch ([`mikecarper/Adafruit_nRF52_Bootloader_OTAFIX` `feature/ota-delta-apply`](https://github.com/mikecarper/Adafruit_nRF52_Bootloader_OTAFIX/tree/feature/ota-delta-apply)); his bootloader is a separate development and does
 > not work together with this firmware's advanced features (see the protocol document).
 
-> **Is my node supported?** OTA works on **ESP32** boards (e.g. Heltec V3) and on the **RAK4631** (nRF52,
-> which needs the special MeshCore bootloader). Other boards build fine but can't self-update yet.
+> **Is my node supported?** OTA works on **ESP32** boards (e.g. Heltec V3 and V4) and on **nRF52** boards with the
+> OTAFIX bootloader for this firmware (e.g. RAK4631, Heltec T096 and T114). Other platforms can't self-update yet.
+> A **companion** has no OTA over LoRa: update it over USB.
 
 ---
 
@@ -63,7 +64,7 @@ ota stats
 ```
 
 On a remote node this is **admin-only** (the remote command console requires the admin password) — send it
-from the app's repeater command screen, or the WiFi/serial OTA console.
+from the app's repeater command screen, or the USB serial console.
 
 ### 2. Find updates available near me
 
@@ -99,40 +100,11 @@ downloaded yet; this is just looking around. (`ota neighbors` / `ota updates` al
 
 ### 3. Download an update
 
-Pick one from the list by its **number**, and say **where** to put it:
+Pick one from the list by its **number**:
 
 ```
-ota pull 1 flash            # stage it in this node's flash, to install here
-ota pull 1 folder           # capture it onto a connected host folder as <id>.mota (don't install here)
-ota pull 1 folder validate  # same capture, warm-started from a seed build on the host (much faster; below)
+ota get 1 flash             # download it into this node's flash, to install here
 ```
-
-The destination is required — `ota pull 1` on its own just shows the choices. **`flash`** is always
-available (stage here, then `ota install`). **`folder`** appears only while a host folder link is
-attached (it shows the link, e.g. `folder: tcp 192.168.4.5`); it streams the firmware straight onto the
-host folder — nothing is staged on this node. That's how you grab an **exact copy of another device's
-firmware** off the mesh (to a `.mota` file) so you can later build a *delta* against firmware you don't
-otherwise have. (`ota get` is an alias.) The other device must offer its own firmware for this: run
-`ota config serve all` on it first (`ota config serve delta` afterwards).
-
-> **Host needed for `folder`:** the host must answer the capture requests (`OP_STAT`/`BEGIN`/`WRITE`/`SREAD`/`FIN`,
-> see [the protocol spec §10.2](ota_protocol.md)). The browser push page does not (it only serves), and the
-> standalone `motatool` still writes and reads format 2, which this firmware refuses. So there is currently no
-> ready-made host for `folder` / `validate` with this firmware; use `flash`.
-
-**`validate` (warm-start, advanced).** Capturing a full image over the radio is slow. If you have a
-*similar* build on the computer (e.g. a fresh recompile of the same firmware), give the host that file as
-its seed and add **`validate`**: the node fetches just the target's block fingerprints, keeps
-every block your seed already matches, and pulls over the radio only the handful that actually differ —
-turning a ~30-minute capture into seconds. The result is still a byte-exact, verified copy of the target.
-
-*Where the seed comes from:* it is the one seed file configured on the host — **not** a file you
-drop into the capture folder, which is only the destination and starts empty. When you run
-`... folder validate`, the node asks the host to begin the capture and the host stamps that seed's payload into the fresh `.part` in the same step — so it is always the file you named, with
-no guessing. **`validate` is the switch:** a plain `folder` pull ignores any seed and fetches from scratch;
-re-running a `validate` pull re-begins fresh (it never resumes a stale partial). Nothing about the seed is
-trusted — every kept block is checked against the target's own fingerprints, so a mismatched or missing seed
-just means those blocks are fetched over the radio (correct result, only slower).
 
 The node fetches in the background, **at low priority**, a piece at a time — possibly from several
 neighbours at once. Check progress with `ota status`. You can keep using your node normally meanwhile.
@@ -143,13 +115,34 @@ Meanwhile the node can fetch a newer one. An `ota get` or `ota update` for somet
 hour. On ESP32, `ota get` and `ota update` answer `new firmware still on trial` for about 10 minutes after an update: the
 download would overwrite the old firmware that the node may have to go back to. `ota boot ok` ends the trial at once.
 
-If a `folder` pull loses its link mid-transfer, `ota status` shows **paused** — the host keeps the
-partial and the pull resumes (filling only what's missing) the moment you reconnect the host; it never
-falls back to flash. To **stop** a download you no longer want:
+To **stop** a download you no longer want:
 
 ```
 ota cancel
 ```
+
+<details>
+<summary>Copy another node's firmware to a computer (special builds only)</summary>
+
+Normal builds leave this out. Build with `-D OTA_FOLDER_PULL=1` to get two more destinations, for when you need an
+**exact copy of another node's firmware** to build a small update against:
+
+```
+ota get 1 folder            # write it to a connected host folder as <id>.mota (nothing is stored on this node)
+ota get 1 folder validate   # the same, but only fetch what differs from a similar build on the host
+```
+
+- `folder` works while a host folder link is attached. The host must answer the capture requests
+  (`OP_STAT`/`BEGIN`/`WRITE`/`SREAD`/`FIN`, see [the protocol spec §10.2](ota_protocol.md)). The browser push page does
+  not (it only serves) and `motatool` only knows format 2, so there is currently **no ready-made host** for it.
+- The other node must offer its own firmware: `ota config serve all` on it first, `serve delta` afterwards.
+  An nRF52 node cannot do that.
+- `validate`: give the host a similar build as its seed. The node fetches the block fingerprints, keeps every block of
+  the seed that matches and fetches the rest. The other node must be built with `OTA_FOLDER_PULL` too. Nothing about the
+  seed is trusted, and a `validate` run always starts fresh.
+- If the link is lost, `ota status` shows **paused**; the host keeps what it has and the copy goes on when it is back.
+
+</details>
 
 ### 4. Install a downloaded update
 
@@ -166,10 +159,17 @@ automatically.)
 
 > **nRF52: how big an update can be.** An nRF52 node installs a *delta* (the difference from the firmware it
 > runs) and must store it before installing. With the current MeshCore bootloader the delta can be
-> LZMA-compressed, about half the size (`ota self` shows `codecs=0x14` or `0x34`). A companion has room for 86,016 B. A **repeater or sensor** with
-> the current MeshCore bootloader has room for 188,416 B (`ota` shows `bl:apply+resume+high`); `ota self`
-> shows the limit as `max delta`. A bigger delta is refused with "update too large to install here". Then
+> LZMA-compressed, about half the size (`ota self` shows `codecs=0x14` or `0x34`). A **repeater or sensor** with
+> the current MeshCore bootloader has room for 155,648 B (`ota` shows `bl:apply+resume+high`). Other nodes, such as a
+> room server or a node with an older bootloader, have room for 53,248 B. Boards with SoftDevice 7 have 4 KB less.
+> `ota self` shows the limit as `max delta` (firmware from before this change shows a larger number, for packages
+> made with the old 608 KB work area; the new packages use 640 KB). A bigger delta is refused with "update too large to install here". Then
 > update in two steps via a version in between, or once over USB/Bluetooth.
+>
+> **nRF52 repeaters: the change to smaller firmware needs USB or Bluetooth once.** nRF52 repeater firmware is now compiled
+> for size (`-Os`) and is about 26 % smaller; other roles are unchanged. Almost all of the code differs from the older,
+> larger builds, so a delta between the two is too big (about 196 KB on a T096 repeater). Flash each repeater once over
+> USB/Bluetooth; after that, OTA updates work as before.
 
 After it reboots, run `ota status` to confirm the new version.
 
@@ -222,7 +222,7 @@ ota config push trusted         # let an operator push ONE update to this node b
 ota config push off             # ignore such requests (default)
 
 ota config serve delta          # only offer small updates (deltas), never this node's full firmware (default)
-ota config serve all            # also offer this node's own full firmware (about 1 MB on ESP32)
+ota config serve all            # ESP32 only: also offer this node's own full firmware (about 1 MB)
 
 ota config airtime 10           # OTA may use 10 % of this node's airtime budget (`set af`) (default)
 ota config airtime off          # no OTA limit, e.g. during a planned update on its own frequency
@@ -255,7 +255,8 @@ ota config fastlane airtime 50        # use at most 50 % of the node's airtime b
 ```
 
 Both sit next to the 869.618 MHz mesh channel without overlapping it. SF5 has less range than SF7; check the
-link between the two nodes with `fltest rx lane` / `fltest tx lane` (see `docs/fltest.md`).
+link between the two nodes with `fltest rx lane` / `fltest tx lane` (a test command that needs a build with
+`-D RADIO_MODE_TEST=1`, see `docs/fltest.md`).
 
 The nodes check with each other before they move (the short code must match), and again on the new channel
 before the transfer continues there. If anything does not fit — not set up on the other node, different
@@ -372,9 +373,7 @@ downloads something else, on nRF52.
 OTA distributes **`.mota`** files — a packaged, verifiable firmware image (full image or a small "delta"
 that only contains what changed). You get them by:
 
-- **Downloading a build.** This fork publishes a rolling **`dev-latest`** release on GitHub with the
-  current firmware for many boards, each accompanied by a `.full.mota` and a tiny `.delta.mota`. Grab the
-  one for your board to test.
+- **Getting one from whoever maintains your firmware.** It must be a delta from the exact firmware your node runs.
 - **Building your own** with the browser push page `tools/mota/web/mota_push.html` — it packages and signs a
   `.mota` from your build (see [its README](../tools/mota/web/README.md)). This is for people distributing
   updates, not everyday operators. (The standalone `motatool` CLI still makes format 2, which this firmware
@@ -390,7 +389,7 @@ that only contains what changed). You get them by:
 | See my firmware + any download | `ota status` (or just `ota`) |
 | Admin: ids/hashes + serving + policy | `ota stats` (admin-only remotely) |
 | Find updates nearby | `ota ls` |
-| Download update #1 | `ota get 1` |
+| Download update #1 | `ota get 1 flash` |
 | Cancel a download | `ota cancel` |
 | Install a finished download | `ota install` |
 | Install an older bootloader on purpose (nRF52) | `ota install force` |
@@ -398,7 +397,7 @@ that only contains what changed). You get them by:
 | Turn on auto-download | `ota config autofetch any` |
 | (auto-download never takes a full image of the version the node already runs — use `ota get` for that) | |
 | Turn on auto-install (trusted only) | `ota config autoinstall trusted` |
-| Also offer this node's own full firmware, e.g. so someone can copy it | `ota config serve all` (default: `delta`) |
+| Also offer this node's own full firmware, e.g. so someone can copy it | `ota config serve all` (ESP32 only; default: `delta`) |
 | Limit how much airtime OTA may use (share of the node's duty cycle, `set af`) | `ota config airtime 10` (default; `off` = no OTA limit) |
 | Move a transfer you start to a faster side channel (both nodes) | `ota config fastlane 869.475 125 7 5` (EU) |
 | Send OTA in a region, so repeaters that only pass scoped floods relay it | `ota config region <name>` (`*` = unscoped) — set it on every node that sends or fetches |

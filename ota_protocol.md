@@ -225,7 +225,7 @@ delta only if `base_hash` matches its own `EndF.body_hash`. After applying, the 
 (sha2-256:32) to `image_hash` before it is booted — the hard security gate.
 
 **A fetcher only requests firmware it can apply.** Each node declares the codec(s) it can apply
-(`set_apply_codec`/`_codec2`/`_codec3`): ESP32 accepts `full` + `sequential` (+ `in-place`, + `sequential+LZMA`), nRF52 accepts
+(`set_apply_codec`/`_codec2`/`_codec3`): ESP32 accepts `full` + `sequential` + `sequential+LZMA`, nRF52 accepts
 `full` + `in-place` (+ `in-place+LZMA` when its bootloader's `codec_mask` has bit 4). `CODEC_FULL` is always acceptable. A `.mota` with an unsupported codec is rejected at
 discovery time, before any blocks are requested.
 
@@ -376,7 +376,7 @@ Message types:
 | `OTA_DATA`         | 0x07 | flood  | one self-describing fragment of a block's data |
 | `OTA_REQ_PROOF`    | 0x08 | flood  | request the merkle proof for one block |
 | `OTA_PROOF`        | 0x09 | flood  | the merkle proof for one block |
-| `OTA_GET_LEAVES`   | 0x0A | flood  | request the target's `leaves[]` fragments (`want_mask`) — warm-start only |
+| `OTA_GET_LEAVES`   | 0x0A | flood  | request the target's `leaves[]` fragments (`want_mask`) — warm-start only (`OTA_FOLDER_PULL`) |
 | `OTA_LEAVES`       | 0x0B | flood  | a fragment of the `leaves[]` array (for host-side seed leaf-diff) |
 | `OTA_NUDGE`        | 0x0C | flood  | ask ONE node (by pubkey prefix) to fetch [+ install] one `manifest_id` (§8.7) |
 
@@ -410,6 +410,10 @@ re-advertise). It is also emitted immediately whenever the served set changes (e
 attached/detached), so peers learn about newly-available firmware without waiting for the next interval:
 
 The same burst follows when a node starts to offer its previous delta (§8.9).
+
+A beacon with `n_motas` 0 says that the node offers nothing (any more). A node that offers nothing does not answer
+queries, so the others drop a pending query to it and stop their automatic retries until it beacons an offer again. Only
+an operator's command (`ota ls`, ...) and a parked transfer still ask it, in case that later beacon was lost.
 
 A node that boots later would otherwise not hear of an update until the holders' next beacon. So a holder that hears
 two beacons of one node 10 to 45 s apart (the boot burst; a periodic beacon is never that close) answers with its own
@@ -494,7 +498,7 @@ OTA_GET_LEAVES:    manifest_id[4]  want_mask(uint16)   # bit k = send leaves fra
 OTA_LEAVES:        manifest_id[4]  frag_idx(1)  frag_total(1)  bytes[]      # up to OTA_LEAVES_FRAG=176 leaf bytes
 ```
 
-- **Warm-start / leaf-diff (`OTA_GET_LEAVES`/`OTA_LEAVES`) — host folder-capture only.** Capturing a
+- **Warm-start / leaf-diff (`OTA_GET_LEAVES`/`OTA_LEAVES`) — host folder-capture only, builds with `-D OTA_FOLDER_PULL`.** Capturing a
   device's firmware into a host folder is slow (a full image is hundreds of blocks). Because
   builds here are non-deterministic, you cannot reproduce the exact target on the host — but a *similar*
   build (e.g. a fresh recompile) is ~99% identical. So the host, given a seed `<similar.mota>`, stages that
@@ -504,8 +508,9 @@ OTA_LEAVES:        manifest_id[4]  frag_idx(1)  frag_total(1)  bytes[]      # up
   manifest root (authenticate), then (3) keep every seeded block whose leaf matches and pull full `OTA_DATA`
   only for the blocks that differ. The `want_mask` is a fixed **uint16**, so `leaves[]` is capped at
   `OTA_LEAVES_MAXFRAG=16` fragments of 22 leaves (`OTA_DIFF_MAX_BLOCKS=352` blocks); larger images just fall back to a full
-  fetch. **Normal P2P nodes never use this** — they target only the blocks they want; the only always-on part
-  is answering `OTA_GET_LEAVES` with leaves the node already holds, so any node's firmware can be captured.
+  fetch. Off by default: a normal build neither sends nor answers `OTA_GET_LEAVES` (it still relays both messages), so
+  the node that is copied needs the flag too. Without an answer the `validate` pull ends as FAILED; a plain `folder`
+  pull needs nothing special from the other node.
 
 - **Block ⇆ fragments:** a 1 KB block is split into self-describing `OTA_DATA` fragments. `frag_off` is the
   byte offset of `data` within the block, so the global position is `block_idx*block_size + frag_off` —
@@ -712,8 +717,8 @@ running firmware is not advertised/served and a completed full download is not r
 offered (the previous delta above, re-seeded delta downloads, `ota host`), and so is anything the operator
 attaches (`ota folder`). Note: `ota pull <#> folder` (capture a remote node's exact firmware) needs that node
 to serve its own image: set `ota config serve all` on it first. Prefs saved by firmware that had `all` as its
-default keep `all` until changed. On ESP32 not for in-place deltas (codec 2: the in-place
-workspace erases more of the slot).
+default keep `all` until changed. An nRF52 node has no `serve all`: no nRF52 node can install a full image. A saved
+`all` is read as `delta` there. On ESP32 only sequential deltas (codec 1 / 3).
 
 ### 8.10 Region scope (`ota config region`)
 
@@ -848,7 +853,7 @@ comes up on the normal radio settings.
 ## 9. Identity, trust & versioning
 
 - **`target_id`** (4 B): `sha2-256:4(pio_env_name)` (little-endian uint32). The env name uniquely captures
-  hardware **and** role/partition, so a node auto-fetches only matching firmware (a companion image is not
+  hardware **and** role/partition, so a node auto-fetches only matching firmware (a room server image is not
   fetched onto a repeater even though it shares `hw_id`). It is **self-described in the firmware's EndF**
   (§2, written by `pio_endf.py`) and read via `ota_self_firmware()`, so it is correct on any build;
   `-D MOTA_TARGET_ID` / `MainBoard::getOtaTargetId()` is the fallback when no EndF identity is present.
@@ -861,6 +866,7 @@ comes up on the normal radio settings.
   its own env name (`MOTA_ENV_NAME`, defined by `tools/mota/pio_endf.py`), so `ota status` names this node's
   target and `ota ls` shows a neighbour's as `[hw <id>]` (or `yours`). On the host,
   `tools/mota/gen_targets.py <id>` names an id (every `ENABLE_OTA` env, resolved from `pio project config`).
+  Companion envs (nRF52 and ESP32) are built without OTA (`tools/mota/pio_companion_no_ota.py`): they are updated over USB.
   (A table of every env in the firmware cost ~16 KB of flash and was dropped.)
 - **`fw_version`:** packed comparable uint32 (`MAJOR<<24 | MINOR<<16 | PATCH<<8 | pre`); also self-described
   in EndF. `ota ls` decodes it for display and flags each update `[yours]` / `[other hw]` / `[?]` by
@@ -889,7 +895,8 @@ verify everything). The serve side (`OtaManager`) keeps a lightweight registry o
 resident "views": `view0` (its own firmware) and one on-demand view loaded from a source when a request
 targets an external mota. Every fetch message carries `manifest_id`, so dispatch is a registry lookup.
 
-The same host-folder link is also a **pull destination** (the reverse direction): `ota pull <#> folder`
+In a build with `-D OTA_FOLDER_PULL` (off by default, no host program supports it today) the same host-folder link is
+also a **pull destination** (the reverse direction): `ota pull <#> folder`
 fetches a `.mota` off the mesh and streams it onto the host as `<mid>.mota` via the seeder STORAGE ops
 (`OP_STAT/BEGIN/WRITE/SREAD/FIN`, see `MotaSeederProto.h`), using a `FolderMotaStore` as the fetch's
 `OtaStore` instead of RAM/flash. This captures an exact copy of a device's firmware — e.g. to build a delta
@@ -920,9 +927,9 @@ blocks) and streams payload blocks from the source on demand; proofs are generat
 ### 10.2 The `mota-seeder` transport (`MotaSeederProto.h`)
 
 A `MotaSource` is fed by a host that serves a folder over the device's **USB serial** (the same console the
-CLI uses — no extra hardware) or, on an ESP32 WiFi companion, over **WiFi (TCP)**. The host in this
+CLI uses — no extra hardware). The host in this
 repository is the browser push page `tools/mota/web/mota_push.html` (Web Serial; it answers `COUNT` /
-`DESCRIBE` / `READ` but not the capture ops, and has no TCP transport). The standalone
+`DESCRIBE` / `READ` but not the capture ops). The standalone
 [`motatool`](https://github.com/vk496/motatool) (`serve --serial` / `--tcp`, incl. capture) implements this
 transport but still speaks format 2, so it does not work with this firmware. The device only emits request frames *while
 actively serving a fetch*, and reads the reply synchronously, so over the shared USB console binary frames
@@ -942,20 +949,14 @@ status: 0 = OK, non-zero = error (out of range / past EOF).
 
 Device CLI: `ota folder on` (attach + announce), `ota folder` (list), `ota folder off`. Build flag
 `OTA_FOLDER_SERIAL` (default stream = console `Serial`; override `OTA_FOLDER_SERIAL_STREAM` + define
-`OTA_FOLDER_SERIAL_BEGIN` for a dedicated UART). On an ESP32 WiFi companion the node also runs a second
-`WiFiServer` on a **dedicated seeder port** (`OTA_SEEDER_TCP_PORT`, default `5001`), separate from the
-companion app port (`TCP_PORT`, default `5000`) — so a TCP seeder host can feed updates while a phone
-app stays connected. The node auto-attaches the source when a seeder client connects and detaches when it
-closes (no `ota folder on` needed over TCP). Verified on hardware: a RAK4631 relays a host folder to a
-Heltec V3 over one USB cable, and a host feeds a Heltec V3 over WiFi (`:5001`) while the companion serves a
-phone on `:5000` — every block merkle-checked.
+`OTA_FOLDER_SERIAL_BEGIN` for a dedicated UART). Verified on hardware: a RAK4631 relays a host folder to a
+Heltec V3 over one USB cable, every block merkle-checked. (The WiFi companion's seeder port 5001 and its `ota` console
+on port 5002 were removed: `motatool` was the only host for the first and the second had no password.)
 
 **Transport-agnostic by design.** The request/response *semantics* (`COUNT` / `DESCRIBE(idx)` /
 `READ(idx, off, len)` over a folder catalog) are independent of the link. The 2-byte magic + XOR checksum +
 resync framing above exists for the shared USB-UART (an unframed byte stream); it is harmless over a
-reliable stream and the **WiFi (TCP)** transport reuses it as-is — both ends just treat the socket as a
-byte stream (on-device, `SerialMotaSource` runs verbatim over an Arduino `Stream`-compatible `WiFiClient`;
-in `motatool`, `TcpTransport` mirrors `SerialTransport`). A future framed link such as **BLE GATT** (an
+reliable stream, so `SerialMotaSource` also runs over any other Arduino `Stream`. A future framed link such as **BLE GATT** (an
 Android phone relaying a folder) could carry the same ops with no magic/checksum at all — a request
 characteristic write delivers `op + args`, the reply notifies `status + payload`. `motatool` reflects this
 split (format 2 only, see above): a transport-free `SeederCore` (the catalog logic) under a swappable framing/transport layer.
@@ -976,7 +977,8 @@ the recommended user-facing forms. Output is plain-language (a user-facing guide
 ota help | ?                       list the commands
 ota status | st  (or bare `ota`)   plain-language: running fw, the one fetch session (state/%/id), serving, keys
 ota ls | neighbors | nbrs | updates | n   discovered updates (queries sources; rows arrive async via OTA_HAVE)
-ota get | pull | download <#|mid8> fetch a chosen mOTA (manual; works regardless of autofetch)
+ota get | pull | download <#|mid8> flash   fetch a chosen mOTA (manual; works regardless of autofetch)
+                                   (folder [validate]: to the host folder instead, -D OTA_FOLDER_PULL builds, §10)
 ota install | apply | applydelta   verify + approve + (ESP32) apply / (nRF52) reboot-to-bootloader
 ota install force                  the same, and accept a bootloader image older than the running one (codec 5)
 ota cancel | drop | stop           drop the current fetch session (frees the slot; stops re-seeding)
@@ -989,13 +991,12 @@ ota self | id                      print this firmware's EndF (body/image size, 
 ota prev [off]                     the delta this node was updated with: show / stop offering it until reboot (§8.9)
 ota folder | fold [on|off]         attach/detach an external .mota folder (host daemon) ; bare = list
 ota config | cfg | set [autofetch|autoinstall|checkpoint|push|hops|advert|serve|airtime|region] ...   show/set persisted policy
-                                   (serve all|delta: offer own full image + full re-seeds, or deltas only)
+                                   (serve all|delta: offer own full image + full re-seeds, or deltas only; all: ESP32 only)
                                    (region <name>|*: flood scope of the OTA packets this node sends, §8.10)
                                    (airtime <1..100>|off: OTA share of this node's duty budget, §8.11)
                                    (fastlane <MHz> <kHz> <sf> <cr>|off: side channel for operator transfers, §8.12)
                                    (fastlane airtime <1..100>: share of the duty budget on the lane, default 100)
 ota key | keys [add|rm <hex>]      trusted signer allowlist ; bare = list
-ota dev ...                        bring-up helpers (stage/recv/serve/verify)
 ```
 
 ---
@@ -1033,7 +1034,8 @@ ota dev ...                        bring-up helpers (stage/recv/serve/verify)
   **High staging (bootloader feature `MOTA_BL_FEAT_HIGH_STAGE`, 0x02).** Repeater and sensor builds create
   no ExtraFS, so `0xD4000..0xED000` is free. There the app stages below `MOTA_NRF52_STAGE_TOP_HIGH` (0xEC000,
   the page under InternalFS, which is then the journal) and requests the apply with `GPREGRET = 0x6B` instead
-  of `0x6A`. Room for a staged in-place delta: 188,416 B instead of 86,016 B (S140 v6; 4 KB less on v7).
+  of `0x6A`. Room for a staged in-place delta: 155,648 B instead of 53,248 B (S140 v6; 4 KB less on v7), with
+  the 640 KB workspace the push page uses (`MOTA_NRF52_INPLACE_MEMORY`, 0xA0000; it was 608 KB, which left 188,416 and 86,016 B).
   The app uses it only when all three agree (`mota_nrf52_stage_top`): the role overrides
   `mota_nrf52_role_keeps_extrafs_free()`, the link map's `__flash_arduino_end` reaches InternalFS (an
   `*_extrafs` ldscript ends at 0xD4000), and the bootloader announces the feature. The bootloader cannot see
