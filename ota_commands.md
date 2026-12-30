@@ -320,7 +320,11 @@ installed by itself.
 
 **Usage:** `ota config hops <0..8>`
 
-How many repeater hops OTA may travel. `0` = direct neighbours only, nothing is relayed.
+How many repeater hops OTA may travel. `0` = direct neighbours only: this node relays nothing, and no node relays
+what this node sends. Packets from other nodes follow their own setting, so set `0` on both the sender and the
+receiver to keep a transfer between them.
+
+With `1` or more, each repeater uses its own `hops` to decide whether to relay.
 
 ### ota config advert
 
@@ -355,6 +359,7 @@ Examples for the EU: `869.475 125 7 5`, or `869.475 125 5 5` (faster, less range
 
 - Repeaters and room servers only. Both nodes need the same setting: compare the code, e.g. `[a3f1]`.
 - Used between direct neighbours for a transfer you start (`ota get`, `ota update`, a nudge), never by autofetch.
+- Interrupted, or the node restarted: it goes back there by itself, until three attempts in a row brought almost nothing.
 
 ### ota config region
 

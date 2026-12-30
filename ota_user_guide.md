@@ -216,7 +216,8 @@ ota config advert 0             # disable periodic re-advertise (still advertise
                                 # a neighbour that has just booted)
 
 ota config hops 3               # how far OTA travels: accept from / relay up to N repeater hops (default 3)
-ota config hops 0               # only exchange OTA with directly-connected nodes (never relay)
+ota config hops 0               # only exchange OTA with directly-connected nodes (never relay, and other nodes
+                                # do not relay what this node sends; set it on both ends of a transfer)
 
 ota config push trusted         # let an operator push ONE update to this node by name (see below)
 ota config push off             # ignore such requests (default)
@@ -263,7 +264,9 @@ before the transfer continues there. If anything does not fit — not set up on 
 settings, no contact on the new channel — the transfer simply carries on on the normal channel, and
 `ota config fastlane` shows why under `last:`. A lost packet on the fastlane is asked for again after about a
 second (then 2, 4 and 6 s if it keeps failing); after 30 s without a new block the node gives up and goes back.
-If it stalled, lost contact or found no neighbour that was ready, the node tries the fastlane again after 20 s (up to 3 times per update).
+If it stalled, lost contact or found no neighbour that was ready, the node tries the fastlane again after 20 s, until three
+attempts in a row have brought fewer than 4 blocks each. It also goes back there when it restarted in the middle of a
+download you started (such a download is not installed by itself unless `ota config autoinstall trusted` is on).
 If the settings differ, correct either node: the download asks again at once when you set it on the node that downloads,
 and within 5 minutes when you set it on the other. `not used:` tells why a running download stays on the normal
 channel, for example because fewer than 4 blocks are left. Both nodes are back on the normal channel when the download is
