@@ -153,9 +153,9 @@ ota install
 ```
 
 The node verifies the firmware one last time, and if everything checks out it installs it and **reboots
-into the new version**. If the check fails, it tells you why and does **not** install. (If you haven't
-added the signer's key, an unsigned/untrusted image will only install with this explicit command — never
-automatically.)
+into the new version**. If the check fails, it tells you why and does **not** install. (An unsigned
+update only installs with this explicit command — never automatically. A signed one also needs its signer in
+`ota key`.)
 
 > **nRF52: how big an update can be.** An nRF52 node installs a *delta* (the difference from the firmware it
 > runs) and must store it before installing. With the current MeshCore bootloader the delta can be
@@ -263,7 +263,10 @@ before the transfer continues there. If anything does not fit — not set up on 
 settings, no contact on the new channel — the transfer simply carries on on the normal channel, and
 `ota config fastlane` shows why under `last:`. A lost packet on the fastlane is asked for again after about a
 second (then 2, 4 and 6 s if it keeps failing); after 30 s without a new block the node gives up and goes back.
-If it stalled, lost contact or found no neighbour that was ready, the node tries the fastlane again after 20 s (up to 3 times per update). Both nodes are back on the normal channel when the download is
+If it stalled, lost contact or found no neighbour that was ready, the node tries the fastlane again after 20 s (up to 3 times per update).
+If the settings differ, correct either node: the download asks again at once when you set it on the node that downloads,
+and within 5 minutes when you set it on the other. `not used:` tells why a running download stays on the normal
+channel, for example because fewer than 4 blocks are left. Both nodes are back on the normal channel when the download is
 done, after 30 s without progress, and after 10 minutes at the latest. While they are on the fastlane they
 do not repeat normal mesh traffic, so update one node at a time. Downloads that start by themselves
 (autofetch) never use the fastlane.
@@ -288,8 +291,8 @@ ota key list                    # show trusted signers
 ota key rm <public-key-hex>     # stop trusting one
 ```
 
-Only updates signed by a trusted key are eligible for auto-install. Manual `ota install` still lets you
-install anything yourself, on your own responsibility.
+Only updates signed by a trusted key are eligible for auto-install. Manual `ota install` also takes an
+unsigned update, on your own responsibility, but refuses a signed one whose signer you have not added.
 
 ---
 
@@ -382,6 +385,8 @@ that only contains what changed). You get them by:
 ---
 
 ## Quick reference
+
+Every command with its options, and what the replies mean: [OTA commands](ota_commands.md).
 
 | I want to… | Command |
 |---|---|
